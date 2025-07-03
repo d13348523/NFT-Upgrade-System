@@ -1,3 +1,9 @@
+(define-trait nft-contract-trait
+  (
+    (transfer (uint principal principal) (response bool uint))
+  )
+)
+
 (define-non-fungible-token upgradeable-nft uint)
 
 (define-constant contract-owner tx-sender)
@@ -7,6 +13,18 @@
 (define-constant err-insufficient-payment (err u103))
 (define-constant err-max-level-reached (err u104))
 (define-constant err-token-exists (err u105))
+
+(define-non-fungible-token marketplace-nft uint)
+
+(define-constant err-not-authorized (err u201))
+(define-constant err-listing-not-found (err u202))
+(define-constant err-auction-ended (err u204))
+(define-constant err-auction-active (err u205))
+(define-constant err-invalid-bid (err u206))
+(define-constant err-self-bid (err u207))
+
+(define-data-var listing-id-nonce uint u1)
+(define-data-var marketplace-fee-rate uint u250)
 
 (define-data-var token-id-nonce uint u1)
 
@@ -224,6 +242,233 @@
 )
 
 (define-public (emergency-withdraw)
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (try! (as-contract (stx-transfer? (stx-get-balance tx-sender) tx-sender contract-owner)))
+    (ok true)
+  )
+)
+
+
+
+
+(define-map listings uint {
+  seller: principal,
+  nft-contract: principal,
+  token-id: uint,
+  price: uint,
+  auction-end: (optional uint),
+  highest-bidder: (optional principal),
+  highest-bid: uint,
+  active: bool
+})
+
+(define-map user-bids {listing-id: uint, bidder: principal} uint)
+(define-map nft-royalties principal uint)
+
+(define-read-only (get-listing (listing-id uint))
+  (map-get? listings listing-id)
+)
+
+(define-read-only (get-marketplace-fee-rate)
+  (var-get marketplace-fee-rate)
+)
+
+(define-read-only (get-user-bid (listing-id uint) (bidder principal))
+  (default-to u0 (map-get? user-bids {listing-id: listing-id, bidder: bidder}))
+)
+
+(define-read-only (calculate-fees (price uint))
+  (let (
+    (marketplace-fee (/ (* price (var-get marketplace-fee-rate)) u10000))
+    (seller-amount (- price marketplace-fee))
+  )
+    {
+      marketplace-fee: marketplace-fee,
+      seller-amount: seller-amount
+    }
+  )
+)
+
+(define-public (set-marketplace-fee (new-rate uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (<= new-rate u1000) err-invalid-bid)
+    (var-set marketplace-fee-rate new-rate)
+    (ok true)
+  )
+)
+
+(define-public (set-nft-royalty (nft-contract principal) (royalty-rate uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (<= royalty-rate u1000) err-invalid-bid)
+    (map-set nft-royalties nft-contract royalty-rate)
+    (ok true)
+  )
+)
+
+;; (define-public (create-listing (nft-contract principal) (token-id uint) (price uint))
+;;   (let (
+;;     (listing-id (var-get listing-id-nonce))
+;;   )
+;;     (try! (contract-call? nft-contract "transfer" token-id tx-sender (as-contract tx-sender)))
+;;     (map-set listings listing-id {
+;;       seller: tx-sender,
+;;       nft-contract: nft-contract,
+;;       token-id: token-id,
+;;       price: price,
+;;       auction-end: none,
+;;       highest-bidder: none,
+;;       highest-bid: u0,
+;;       active: true
+;;     })
+;;     (var-set listing-id-nonce (+ listing-id u1))
+;;     (ok listing-id)
+;;   )
+;; )
+
+;; (define-public (create-auction (nft-contract principal) (token-id uint) (starting-price uint) (duration uint))
+;;   (let (
+;;     (listing-id (var-get listing-id-nonce))
+;;     (auction-end (+ stacks-block-height duration))
+;;   )
+;;     (try! (contract-call? nft-contract "transfer" token-id tx-sender (as-contract tx-sender)))
+;;     (map-set listings listing-id {
+;;       seller: tx-sender,
+;;       nft-contract: nft-contract,
+;;       token-id: token-id,
+;;       price: starting-price,
+;;       auction-end: (some auction-end),
+;;       highest-bidder: none,
+;;       highest-bid: starting-price,
+;;       active: true
+;;     })
+;;     (var-set listing-id-nonce (+ listing-id u1))
+;;     (ok listing-id)
+;;   )
+;; )
+
+;; (define-public (buy-now (listing-id uint))
+;;   (let (
+;;     (listing (unwrap! (map-get? listings listing-id) err-listing-not-found))
+;;     (fees (calculate-fees (get price listing)))
+;;   )
+;;     (asserts! (get active listing) err-listing-not-found)
+;;     (asserts! (is-none (get auction-end listing)) err-auction-active)
+;;     (try! (stx-transfer? (get price listing) tx-sender (as-contract tx-sender)))
+;;     (try! (as-contract (stx-transfer? (get seller-amount fees) tx-sender (get seller listing))))
+;;     (try! (as-contract (stx-transfer? (get marketplace-fee fees) tx-sender contract-owner)))
+;;     (try! (as-contract (contract-call? (get nft-contract listing) "transfer" (get token-id listing) (as-contract tx-sender) tx-sender)))
+;;     (map-set listings listing-id (merge listing {active: false}))
+;;     (ok true)
+;;   )
+;; )
+
+(define-public (place-bid (listing-id uint) (bid-amount uint))
+  (let (
+    (listing (unwrap! (map-get? listings listing-id) err-listing-not-found))
+    (auction-end (unwrap! (get auction-end listing) err-auction-active))
+    (current-bid (get-user-bid listing-id tx-sender))
+    (total-bid (+ current-bid bid-amount))
+  )
+    (asserts! (get active listing) err-listing-not-found)
+    (asserts! (< stacks-block-height auction-end) err-auction-ended)
+    (asserts! (not (is-eq tx-sender (get seller listing))) err-self-bid)
+    (asserts! (> total-bid (get highest-bid listing)) err-invalid-bid)
+    (try! (stx-transfer? bid-amount tx-sender (as-contract tx-sender)))
+    (map-set user-bids {listing-id: listing-id, bidder: tx-sender} total-bid)
+    (map-set listings listing-id (merge listing {
+      highest-bidder: (some tx-sender),
+      highest-bid: total-bid
+    }))
+    (ok total-bid)
+  )
+)
+
+;; (define-public (finalize-auction (listing-id uint))
+;;   (let (
+;;     (listing (unwrap! (map-get? listings listing-id) err-listing-not-found))
+;;     (auction-end (unwrap! (get auction-end listing) err-auction-active))
+;;     (winner (get highest-bidder listing))
+;;     (winning-bid (get highest-bid listing))
+;;     (fees (calculate-fees winning-bid))
+;;   )
+;;     (asserts! (get active listing) err-listing-not-found)
+;;     (asserts! (>= stacks-block-height auction-end) err-auction-active)
+;;     (if (is-some winner)
+;;       (begin
+;;         (try! (as-contract (stx-transfer? (get seller-amount fees) tx-sender (get seller listing))))
+;;         (try! (as-contract (stx-transfer? (get marketplace-fee fees) tx-sender contract-owner)))
+;;         (try! (as-contract (contract-call? (get nft-contract listing) "transfer" (get token-id listing) tx-sender (unwrap-panic winner))))
+;;         (map-set listings listing-id (merge listing {active: false}))
+;;         (ok true)
+;;       )
+;;       (begin
+;;         (try! (as-contract (contract-call? (get nft-contract listing) "transfer" (get token-id listing) tx-sender (get seller listing))))
+;;         (map-set listings listing-id (merge listing {active: false}))
+;;         (ok false)
+;;       )
+;;     )
+;;   )
+;; )
+
+(define-public (withdraw-bid (listing-id uint))
+  (let (
+    (listing (unwrap! (map-get? listings listing-id) err-listing-not-found))
+    (user-bid (get-user-bid listing-id tx-sender))
+    (is-winner (is-eq (some tx-sender) (get highest-bidder listing)))
+    (auction-end (get auction-end listing))
+  )
+    (asserts! (> user-bid u0) err-invalid-bid)
+    (asserts! (or 
+      (not (get active listing))
+      (and (is-some auction-end) (>= stacks-block-height (unwrap-panic auction-end)) (not is-winner))
+    ) err-auction-active)
+    (try! (as-contract (stx-transfer? user-bid tx-sender tx-sender)))
+    (map-delete user-bids {listing-id: listing-id, bidder: tx-sender})
+    (ok user-bid)
+  )
+)
+
+;; (define-public (cancel-listing (listing-id uint))
+;;   (let (
+;;     (listing (unwrap! (map-get? listings listing-id) err-listing-not-found))
+;;   )
+;;     (asserts! (is-eq tx-sender (get seller listing)) err-not-authorized)
+;;     (asserts! (get active listing) err-listing-not-found)
+;;     (asserts! (is-none (get auction-end listing)) err-auction-active)
+;;     (try! (as-contract (contract-call? (get nft-contract listing) "transfer" (get token-id listing) (as-contract tx-sender) (get seller listing))))
+;;     (map-set listings listing-id (merge listing {active: false}))
+;;     (ok true)
+;;   )
+;; )
+
+;; (define-public (get-active-listings (start uint) (limit uint))
+;;   (let (
+;;     (current-nonce (var-get listing-id-nonce))
+;;     (end (min (+ start limit) current-nonce))
+;;   )
+;;     (ok (filter-active-listings start end))
+;;   )
+;; )
+
+(define-private (filter-active-listings (start uint) (end uint))
+  (map get-listing-if-active (list start))
+)
+
+(define-private (get-listing-if-active (listing-id uint))
+  (let (
+    (listing (map-get? listings listing-id))
+  )
+    (if (and (is-some listing) (get active (unwrap-panic listing)))
+      listing
+      none
+    )
+  )
+)
+
+(define-public (emergency-withdraw-fees)
   (begin
     (asserts! (is-eq tx-sender contract-owner) err-owner-only)
     (try! (as-contract (stx-transfer? (stx-get-balance tx-sender) tx-sender contract-owner)))
