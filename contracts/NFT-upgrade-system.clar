@@ -32,6 +32,16 @@
 (define-map token-experience uint uint)
 (define-map token-metadata uint {name: (string-ascii 50), description: (string-ascii 200)})
 
+(define-map token-attributes uint {
+  strength: uint,
+  agility: uint,
+  intelligence: uint,
+  vitality: uint,
+  luck: uint
+})
+
+(define-map attribute-points uint uint)
+
 (define-read-only (get-last-token-id)
   (- (var-get token-id-nonce) u1)
 )
@@ -46,6 +56,15 @@
 
 (define-read-only (get-token-metadata (token-id uint))
   (map-get? token-metadata token-id)
+)
+
+(define-read-only (get-token-attributes (token-id uint))
+  (default-to {strength: u10, agility: u10, intelligence: u10, vitality: u10, luck: u10}
+    (map-get? token-attributes token-id))
+)
+
+(define-read-only (get-attribute-points (token-id uint))
+  (default-to u0 (map-get? attribute-points token-id))
 )
 
 (define-read-only (get-token-owner (token-id uint))
@@ -91,6 +110,8 @@
     (map-set token-levels token-id u1)
     (map-set token-experience token-id u0)
     (map-set token-metadata token-id {name: name, description: description})
+    (map-set token-attributes token-id {strength: u10, agility: u10, intelligence: u10, vitality: u10, luck: u10})
+    (map-set attribute-points token-id u5)
     (var-set token-id-nonce (+ token-id u1))
     (ok token-id)
   )
@@ -128,6 +149,7 @@
     (try! (stx-transfer? upgrade-cost tx-sender contract-owner))
     (map-set token-levels token-id (+ current-level u1))
     (map-set token-experience token-id (- current-exp exp-needed))
+    (map-set attribute-points token-id (+ (get-attribute-points token-id) u3))
     (ok (+ current-level u1))
   )
 )
@@ -230,14 +252,111 @@
     (exp-needed (get-experience-needed level))
     (can-upgrade (can-level-up token-id))
     (upgrade-cost (get-upgrade-cost level))
+    (attributes (get-token-attributes token-id))
+    (attribute-pts (get-attribute-points token-id))
   )
     (ok {
       level: level,
       experience: experience,
       experience-needed: exp-needed,
       can-level-up: can-upgrade,
-      upgrade-cost: upgrade-cost
+      upgrade-cost: upgrade-cost,
+      attributes: attributes,
+      attribute-points: attribute-pts
     })
+  )
+)
+
+(define-public (allocate-attribute-point (token-id uint) (attribute (string-ascii 20)) (points uint))
+  (let (
+    (token-owner (unwrap! (nft-get-owner? upgradeable-nft token-id) err-token-not-found))
+    (current-points (get-attribute-points token-id))
+    (current-attrs (get-token-attributes token-id))
+  )
+    (asserts! (is-eq tx-sender token-owner) err-not-token-owner)
+    (asserts! (>= current-points points) err-insufficient-payment)
+    (asserts! (<= points u10) err-invalid-bid)
+    (if (is-eq attribute "strength")
+      (begin
+        (map-set token-attributes token-id (merge current-attrs {strength: (+ (get strength current-attrs) points)}))
+        (map-set attribute-points token-id (- current-points points))
+        (ok points)
+      )
+      (if (is-eq attribute "agility")
+        (begin
+          (map-set token-attributes token-id (merge current-attrs {agility: (+ (get agility current-attrs) points)}))
+          (map-set attribute-points token-id (- current-points points))
+          (ok points)
+        )
+        (if (is-eq attribute "intelligence")
+          (begin
+            (map-set token-attributes token-id (merge current-attrs {intelligence: (+ (get intelligence current-attrs) points)}))
+            (map-set attribute-points token-id (- current-points points))
+            (ok points)
+          )
+          (if (is-eq attribute "vitality")
+            (begin
+              (map-set token-attributes token-id (merge current-attrs {vitality: (+ (get vitality current-attrs) points)}))
+              (map-set attribute-points token-id (- current-points points))
+              (ok points)
+            )
+            (if (is-eq attribute "luck")
+              (begin
+                (map-set token-attributes token-id (merge current-attrs {luck: (+ (get luck current-attrs) points)}))
+                (map-set attribute-points token-id (- current-points points))
+                (ok points)
+              )
+              (err u999)
+            )
+          )
+        )
+      )
+    )
+  )
+)
+
+(define-public (strength-training (token-id uint))
+  (let (
+    (token-owner (unwrap! (nft-get-owner? upgradeable-nft token-id) err-token-not-found))
+    (training-cost u600000)
+    (exp-gained u20)
+    (current-attrs (get-token-attributes token-id))
+  )
+    (asserts! (is-eq tx-sender token-owner) err-not-token-owner)
+    (try! (stx-transfer? training-cost tx-sender contract-owner))
+    (try! (gain-experience token-id exp-gained))
+    (map-set token-attributes token-id (merge current-attrs {strength: (+ (get strength current-attrs) u2)}))
+    (ok exp-gained)
+  )
+)
+
+(define-public (agility-training (token-id uint))
+  (let (
+    (token-owner (unwrap! (nft-get-owner? upgradeable-nft token-id) err-token-not-found))
+    (training-cost u500000)
+    (exp-gained u15)
+    (current-attrs (get-token-attributes token-id))
+  )
+    (asserts! (is-eq tx-sender token-owner) err-not-token-owner)
+    (try! (stx-transfer? training-cost tx-sender contract-owner))
+    (try! (gain-experience token-id exp-gained))
+    (map-set token-attributes token-id (merge current-attrs {agility: (+ (get agility current-attrs) u2)}))
+    (ok exp-gained)
+  )
+)
+
+(define-public (intelligence-training (token-id uint))
+  (let (
+    (token-owner (unwrap! (nft-get-owner? upgradeable-nft token-id) err-token-not-found))
+    (training-cost u400000)
+    (exp-gained u18)
+    (current-attrs (get-token-attributes token-id))
+  )
+    (asserts! (is-eq tx-sender token-owner) err-not-token-owner)
+    (try! (stx-transfer? training-cost tx-sender contract-owner))
+    (try! (gain-experience token-id exp-gained))
+    (map-set token-attributes token-id (merge current-attrs {intelligence: (+ (get intelligence current-attrs) u2)}))
+    (ok exp-gained)
   )
 )
 
