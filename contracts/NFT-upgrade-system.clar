@@ -22,6 +22,8 @@
 (define-constant err-auction-active (err u205))
 (define-constant err-invalid-bid (err u206))
 (define-constant err-self-bid (err u207))
+(define-constant err-level-too-low (err u208))
+(define-constant err-already-prestiged (err u209))
 
 (define-data-var listing-id-nonce uint u1)
 (define-data-var marketplace-fee-rate uint u250)
@@ -41,6 +43,17 @@
 })
 
 (define-map attribute-points uint uint)
+
+(define-map token-prestige uint uint)
+(define-map prestige-bonuses uint {
+  exp-multiplier: uint,
+  cost-reduction: uint,
+  bonus-attributes: uint
+})
+(define-map daily-prestige-claims {user: principal, day: uint} bool)
+
+(define-non-fungible-token prestige-token uint)
+(define-data-var prestige-token-nonce uint u1)
 
 (define-read-only (get-last-token-id)
   (- (var-get token-id-nonce) u1)
@@ -65,6 +78,28 @@
 
 (define-read-only (get-attribute-points (token-id uint))
   (default-to u0 (map-get? attribute-points token-id))
+)
+
+(define-read-only (get-token-prestige (token-id uint))
+  (default-to u0 (map-get? token-prestige token-id))
+)
+
+(define-read-only (get-prestige-bonuses (prestige-level uint))
+  (default-to {exp-multiplier: u100, cost-reduction: u0, bonus-attributes: u0}
+    (map-get? prestige-bonuses prestige-level))
+)
+
+(define-read-only (calculate-prestige-multiplier (token-id uint))
+  (let (
+    (prestige-level (get-token-prestige token-id))
+    (bonuses (get-prestige-bonuses prestige-level))
+  )
+    (get exp-multiplier bonuses)
+  )
+)
+
+(define-read-only (get-current-day)
+  (/ stacks-block-height u144)
 )
 
 (define-read-only (get-token-owner (token-id uint))
@@ -112,6 +147,7 @@
     (map-set token-metadata token-id {name: name, description: description})
     (map-set token-attributes token-id {strength: u10, agility: u10, intelligence: u10, vitality: u10, luck: u10})
     (map-set attribute-points token-id u5)
+    (map-set token-prestige token-id u0)
     (var-set token-id-nonce (+ token-id u1))
     (ok token-id)
   )
@@ -128,9 +164,11 @@
   (let (
     (token-owner (unwrap! (nft-get-owner? upgradeable-nft token-id) err-token-not-found))
     (current-exp (get-token-experience token-id))
+    (multiplier (calculate-prestige-multiplier token-id))
+    (boosted-exp (/ (* exp-amount multiplier) u100))
   )
     (asserts! (is-eq tx-sender token-owner) err-not-token-owner)
-    (map-set token-experience token-id (+ current-exp exp-amount))
+    (map-set token-experience token-id (+ current-exp boosted-exp))
     (ok true)
   )
 )
@@ -254,6 +292,8 @@
     (upgrade-cost (get-upgrade-cost level))
     (attributes (get-token-attributes token-id))
     (attribute-pts (get-attribute-points token-id))
+    (prestige-level (get-token-prestige token-id))
+    (prestige-bonus-data (get-prestige-bonuses prestige-level))
   )
     (ok {
       level: level,
@@ -262,7 +302,9 @@
       can-level-up: can-upgrade,
       upgrade-cost: upgrade-cost,
       attributes: attributes,
-      attribute-points: attribute-pts
+      attribute-points: attribute-pts,
+      prestige-level: prestige-level,
+      prestige-bonuses: prestige-bonus-data
     })
   )
 )
@@ -357,6 +399,55 @@
     (try! (gain-experience token-id exp-gained))
     (map-set token-attributes token-id (merge current-attrs {intelligence: (+ (get intelligence current-attrs) u2)}))
     (ok exp-gained)
+  )
+)
+
+(define-public (prestige-nft (token-id uint))
+  (let (
+    (token-owner (unwrap! (nft-get-owner? upgradeable-nft token-id) err-token-not-found))
+    (current-level (get-token-level token-id))
+    (current-prestige (get-token-prestige token-id))
+    (prestige-token-id (var-get prestige-token-nonce))
+  )
+    (asserts! (is-eq tx-sender token-owner) err-not-token-owner)
+    (asserts! (>= current-level u30) err-level-too-low)
+    (map-set token-levels token-id u1)
+    (map-set token-experience token-id u0)
+    (map-set attribute-points token-id (+ u5 (* current-prestige u2)))
+    (map-set token-prestige token-id (+ current-prestige u1))
+    (map-set prestige-bonuses (+ current-prestige u1) {
+      exp-multiplier: (+ u100 (* (+ current-prestige u1) u20)),
+      cost-reduction: (* (+ current-prestige u1) u5),
+      bonus-attributes: (* (+ current-prestige u1) u3)
+    })
+    (try! (nft-mint? prestige-token prestige-token-id token-owner))
+    (var-set prestige-token-nonce (+ prestige-token-id u1))
+    (ok (+ current-prestige u1))
+  )
+)
+
+(define-public (claim-daily-prestige-bonus)
+  (let (
+    (current-day (get-current-day))
+    (claim-key {user: tx-sender, day: current-day})
+    (already-claimed (default-to false (map-get? daily-prestige-claims claim-key)))
+  )
+    (asserts! (not already-claimed) err-already-prestiged)
+    (map-set daily-prestige-claims claim-key true)
+    (try! (stx-transfer? u100000 contract-owner tx-sender))
+    (ok u100000)
+  )
+)
+
+(define-public (set-prestige-bonuses (prestige-level uint) (exp-mult uint) (cost-red uint) (bonus-attrs uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (map-set prestige-bonuses prestige-level {
+      exp-multiplier: exp-mult,
+      cost-reduction: cost-red,
+      bonus-attributes: bonus-attrs
+    })
+    (ok true)
   )
 )
 
