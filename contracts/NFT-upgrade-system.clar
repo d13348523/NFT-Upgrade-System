@@ -24,6 +24,10 @@
 (define-constant err-self-bid (err u207))
 (define-constant err-level-too-low (err u208))
 (define-constant err-already-prestiged (err u209))
+(define-constant err-nft-staked (err u210))
+(define-constant err-nft-not-staked (err u211))
+(define-constant err-cooldown-active (err u212))
+(define-constant err-no-rewards (err u213))
 
 (define-data-var listing-id-nonce uint u1)
 (define-data-var marketplace-fee-rate uint u250)
@@ -54,6 +58,16 @@
 
 (define-non-fungible-token prestige-token uint)
 (define-data-var prestige-token-nonce uint u1)
+
+(define-map staked-nfts uint {
+  owner: principal,
+  staked-at: uint,
+  last-claim: uint
+})
+
+(define-map staking-pool principal uint)
+(define-data-var total-staked uint u0)
+(define-data-var reward-pool-balance uint u0)
 
 (define-read-only (get-last-token-id)
   (- (var-get token-id-nonce) u1)
@@ -100,6 +114,37 @@
 
 (define-read-only (get-current-day)
   (/ stacks-block-height u144)
+)
+
+(define-read-only (get-staking-info (token-id uint))
+  (map-get? staked-nfts token-id)
+)
+
+(define-read-only (is-nft-staked (token-id uint))
+  (is-some (map-get? staked-nfts token-id))
+)
+
+(define-read-only (get-total-staked)
+  (var-get total-staked)
+)
+
+(define-read-only (calculate-staking-rewards (token-id uint))
+  (let (
+    (staking-info (unwrap! (map-get? staked-nfts token-id) (ok u0)))
+    (current-block stacks-block-height)
+    (staked-at (get staked-at staking-info))
+    (last-claim (get last-claim staking-info))
+    (blocks-since-claim (- current-block last-claim))
+    (level (get-token-level token-id))
+    (prestige-level (get-token-prestige token-id))
+    (base-reward-per-block u10)
+    (level-multiplier (+ u100 (* level u5)))
+    (prestige-multiplier (+ u100 (* prestige-level u25)))
+    (total-multiplier (/ (* level-multiplier prestige-multiplier) u10000))
+    (reward (/ (* (* blocks-since-claim base-reward-per-block) total-multiplier) u100))
+  )
+    (ok reward)
+  )
 )
 
 (define-read-only (get-token-owner (token-id uint))
@@ -447,6 +492,74 @@
       cost-reduction: cost-red,
       bonus-attributes: bonus-attrs
     })
+    (ok true)
+  )
+)
+
+(define-public (stake-nft (token-id uint))
+  (let (
+    (token-owner (unwrap! (nft-get-owner? upgradeable-nft token-id) err-token-not-found))
+    (current-block stacks-block-height)
+  )
+    (asserts! (is-eq tx-sender token-owner) err-not-token-owner)
+    (asserts! (not (is-nft-staked token-id)) err-nft-staked)
+    (map-set staked-nfts token-id {
+      owner: tx-sender,
+      staked-at: current-block,
+      last-claim: current-block
+    })
+    (var-set total-staked (+ (var-get total-staked) u1))
+    (ok true)
+  )
+)
+
+(define-public (unstake-nft (token-id uint))
+  (let (
+    (staking-info (unwrap! (map-get? staked-nfts token-id) err-nft-not-staked))
+    (staker (get owner staking-info))
+    (staked-at (get staked-at staking-info))
+    (current-block stacks-block-height)
+    (blocks-staked (- current-block staked-at))
+    (min-staking-period u144)
+  )
+    (asserts! (is-eq tx-sender staker) err-not-token-owner)
+    (asserts! (>= blocks-staked min-staking-period) err-cooldown-active)
+    (try! (claim-staking-rewards token-id))
+    (map-delete staked-nfts token-id)
+    (var-set total-staked (- (var-get total-staked) u1))
+    (ok true)
+  )
+)
+
+(define-public (claim-staking-rewards (token-id uint))
+  (let (
+    (staking-info (unwrap! (map-get? staked-nfts token-id) err-nft-not-staked))
+    (staker (get owner staking-info))
+    (reward (unwrap! (calculate-staking-rewards token-id) err-no-rewards))
+    (current-block stacks-block-height)
+  )
+    (asserts! (is-eq tx-sender staker) err-not-token-owner)
+    (asserts! (> reward u0) err-no-rewards)
+    (try! (as-contract (stx-transfer? reward tx-sender staker)))
+    (map-set staked-nfts token-id (merge staking-info {last-claim: current-block}))
+    (ok reward)
+  )
+)
+
+(define-public (fund-reward-pool (amount uint))
+  (begin
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    (var-set reward-pool-balance (+ (var-get reward-pool-balance) amount))
+    (ok true)
+  )
+)
+
+(define-public (withdraw-reward-pool (amount uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (<= amount (var-get reward-pool-balance)) err-insufficient-payment)
+    (try! (as-contract (stx-transfer? amount tx-sender contract-owner)))
+    (var-set reward-pool-balance (- (var-get reward-pool-balance) amount))
     (ok true)
   )
 )
