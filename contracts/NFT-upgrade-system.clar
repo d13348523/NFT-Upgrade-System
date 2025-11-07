@@ -29,6 +29,8 @@
 (define-constant err-cooldown-active (err u212))
 (define-constant err-no-rewards (err u213))
 
+(define-constant err-not-approved (err u214))
+
 (define-data-var listing-id-nonce uint u1)
 (define-data-var marketplace-fee-rate uint u250)
 
@@ -47,6 +49,8 @@
 })
 
 (define-map attribute-points uint uint)
+
+(define-map operator-approvals {owner: principal, operator: principal} bool)
 
 (define-map token-prestige uint uint)
 (define-map prestige-bonuses uint {
@@ -202,6 +206,28 @@
   (begin
     (asserts! (is-eq tx-sender sender) err-not-token-owner)
     (nft-transfer? upgradeable-nft token-id sender recipient)
+  )
+)
+
+(define-read-only (is-approved-operator (owner principal) (operator principal))
+  (default-to false (map-get? operator-approvals {owner: owner, operator: operator}))
+)
+
+(define-public (set-operator-approval (operator principal) (approved bool))
+  (begin
+    (map-set operator-approvals {owner: tx-sender, operator: operator} approved)
+    (ok approved)
+  )
+)
+
+(define-public (operator-transfer (token-id uint) (owner principal) (recipient principal))
+  (let (
+    (token-owner (unwrap! (nft-get-owner? upgradeable-nft token-id) err-token-not-found))
+    (approved (is-approved-operator owner tx-sender))
+  )
+    (asserts! (is-eq token-owner owner) err-not-token-owner)
+    (asserts! (or (is-eq tx-sender owner) approved) err-not-approved)
+    (nft-transfer? upgradeable-nft token-id owner recipient)
   )
 )
 
